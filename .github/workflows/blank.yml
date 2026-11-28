@@ -1,93 +1,165 @@
-
-name: Windows 7 Style
+name: RDP
 
 on:
   workflow_dispatch:
 
 jobs:
-  windows-style:
+  secure-rdp:
     runs-on: windows-latest
-    timeout-minutes: 10
+    timeout-minutes: 3600
 
     steps:
-      - name: Apply Windows 7 Style
-        shell: powershell
+      - name: Configure Windows Desktop
         run: |
-          # Light Windows theme
-          $theme = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+          New-Item -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize" -Force
+          Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize" -Name "AppsUseLightTheme" -Value 0
+          Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize" -Name "SystemUsesLightTheme" -Value 0
+          Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize" -Name "EnableTransparency" -Value 1
 
-          New-Item -Path $theme -Force | Out-Null
+          New-Item -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Force
+          Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Name "TaskbarAl" -Value 0
+          Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Name "HideFileExt" -Value 0
+          Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Name "Hidden" -Value 1
 
-          Set-ItemProperty -Path $theme `
-            -Name AppsUseLightTheme -Value 1
+          # Enable secure Remote Desktop
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 1 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "SecurityLayer" -Value 1 -Force
 
-          Set-ItemProperty -Path $theme `
-            -Name SystemUsesLightTheme -Value 1
+          # Allow RDP through Tailscale only
+          netsh advfirewall firewall delete rule name="RDP-Tailscale"
+          netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389 remoteip=100.64.0.0/10
 
-          Set-ItemProperty -Path $theme `
-            -Name EnableTransparency -Value 1
-
-          # Explorer appearance
-          $explorer = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
-
-          New-Item -Path $explorer -Force | Out-Null
-
-          # Left-aligned taskbar
-          Set-ItemProperty -Path $explorer `
-            -Name TaskbarAl -Value 0
-
-          # Show file extensions
-          Set-ItemProperty -Path $explorer `
-            -Name HideFileExt -Value 0
-
-          # Hide hidden files
-          Set-ItemProperty -Path $explorer `
-            -Name Hidden -Value 2
-
-          # Hide Task View button
-          Set-ItemProperty -Path $explorer `
-            -Name ShowTaskViewButton -Value 0
-
-          # Windows 7 blue accent
-          $dwm = "HKCU:\Software\Microsoft\Windows\DWM"
-
-          New-Item -Path $dwm -Force | Out-Null
-
-          Set-ItemProperty -Path $dwm `
-            -Name ColorizationColor `
-            -Value 0xC40078D7
-
-          Set-ItemProperty -Path $dwm `
-            -Name ColorizationColorBalance `
-            -Value 100
-
-          # Show This PC and Recycle Bin
-          $icons = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\HideDesktopIcons\NewStartPanel"
-
-          New-Item -Path $icons -Force | Out-Null
-
-          Set-ItemProperty -Path $icons `
-            -Name "{20D04FE0-3AEA-1069-A2D8-08002B30309D}" `
-            -Value 0
-
-          Set-ItemProperty -Path $icons `
-            -Name "{645FF040-5081-101B-9F08-00AA002F954E}" `
-            -Value 0
-
-          # Refresh Explorer if available
-          Stop-Process -Name explorer -Force `
-            -ErrorAction SilentlyContinue
-
-          Start-Process explorer.exe `
-            -ErrorAction SilentlyContinue
-
-          Write-Host "Windows 7-style appearance settings applied."
-
-      - name: Check Windows Version
-        shell: powershell
+      - name: Create RDP User
         run: |
-          Get-ComputerInfo |
-            Select-Object WindowsProductName,
-                          WindowsVersion,
-                          OsArchitecture
-                          
+          Add-Type -AssemblyName System.Security
+
+          $charSet = @{
+              Upper   = [char[]](65..90)
+              Lower   = [char[]](97..122)
+              Number  = [char[]](48..57)
+              Special = ([char[]](33..47) + [char[]](58..64) + [char[]](91..96) + [char[]](123..126))
+          }
+
+          $rawPassword = @()
+          $rawPassword += $charSet.Upper | Get-Random -Count 4
+          $rawPassword += $charSet.Lower | Get-Random -Count 4
+          $rawPassword += $charSet.Number | Get-Random -Count 4
+          $rawPassword += $charSet.Special | Get-Random -Count 4
+
+          $password = -join ($rawPassword | Sort-Object { Get-Random })
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+
+          New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires
+          Add-LocalGroupMember -Group "Administrators" -Member "RDP"
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP"
+
+          "RDP_CREDS=User: RDP | Password: $password" >> $env:GITHUB_ENV
+
+          if (-not (Get-LocalUser -Name "RDP")) {
+              Write-Error "User creation failed"
+              exit 1
+          }
+
+      - name: Install RDP Login Popup
+        run: |
+          # Create a real Windows dialog using VBScript
+          $popupPath = "C:\ProgramData\RdpPopup.vbs"
+
+          $popupScript = @'
+          Set WshShell = CreateObject("WScript.Shell")
+
+          message = "Windows created a temporary paging file on your computer " & _
+          "because of a problem that occurred with your paging file " & _
+          "configuration when you started your computer. The total " & _
+          "paging file size for all disk drives may be somewhat larger " & _
+          "than the size you specified."
+
+          WshShell.Popup message, 0, "System Properties", 64
+          '@
+
+          Set-Content -Path $popupPath -Value $popupScript -Encoding ASCII
+
+          # Schedule popup for every RDP login
+          $account = "$env:COMPUTERNAME\RDP"
+
+          $action = New-ScheduledTaskAction `
+              -Execute "$env:SystemRoot\System32\wscript.exe" `
+              -Argument "`"$popupPath`""
+
+          $trigger = New-ScheduledTaskTrigger -AtLogOn -User $account
+          $trigger.Delay = "PT5S"
+
+          $principal = New-ScheduledTaskPrincipal `
+              -UserId $account `
+              -LogonType Interactive `
+              -RunLevel Limited
+
+          $settings = New-ScheduledTaskSettingsSet `
+              -AllowStartIfOnBatteries `
+              -DontStopIfGoingOnBatteries
+
+          Register-ScheduledTask `
+              -TaskName "RDP System Properties Popup" `
+              -Action $action `
+              -Trigger $trigger `
+              -Principal $principal `
+              -Settings $settings `
+              -Force
+
+          Write-Host "RDP login popup configured successfully."
+
+      - name: Install Tailscale
+        run: |
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $installerPath = "$env:TEMP\tailscale.msi"
+
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+          Remove-Item $installerPath -Force
+
+      - name: Establish Tailscale Connection
+        run: |
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-$env:GITHUB_RUN_ID
+
+          $tsIP = $null
+          $retries = 0
+
+          while (-not $tsIP -and $retries -lt 10) {
+              $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
+              Start-Sleep -Seconds 5
+              $retries++
+          }
+
+          if (-not $tsIP) {
+              Write-Error "Tailscale IP not assigned. Exiting."
+              exit 1
+          }
+
+          echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+
+      - name: Verify RDP Accessibility
+        run: |
+          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
+
+          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
+
+          if (-not $testResult.TcpTestSucceeded) {
+              Write-Error "TCP connection to RDP port 3389 failed"
+              exit 1
+          }
+
+          Write-Host "TCP connectivity successful!"
+
+      - name: Maintain Connection
+        run: |
+          Write-Host "`n=== RDP ACCESS ==="
+          Write-Host "Address: $env:TAILSCALE_IP"
+          Write-Host "Username: RDP"
+          Write-Host "Credentials: $env:RDP_CREDS"
+          Write-Host "==================`n"
+
+          while ($true) {
+              Write-Host "[$(Get-Date)] RDP Active"
+              Start-Sleep -Seconds 300
+          }
