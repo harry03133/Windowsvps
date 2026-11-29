@@ -4,94 +4,212 @@ name: Temporary Windows RDP
 on:
   workflow_dispatch:
 
-permissions:
-  id-token: write
-  contents: read
-
 jobs:
-  windows-rdp:
+  secure-rdp:
     runs-on: windows-2022
     timeout-minutes: 360
 
     steps:
-      - name: Configure Remote Desktop
+      - name: Configure Windows Desktop
+        shell: pwsh
+        run: |
+          # Dark theme
+          $theme = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+
+          New-Item -Path $theme -Force | Out-Null
+
+          Set-ItemProperty $theme AppsUseLightTheme 0
+          Set-ItemProperty $theme SystemUsesLightTheme 0
+          Set-ItemProperty $theme EnableTransparency 1
+
+          # Explorer settings
+          $explorer = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+
+          New-Item -Path $explorer -Force | Out-Null
+
+          Set-ItemProperty $explorer HideFileExt 0
+          Set-ItemProperty $explorer Hidden 1
+
+          Write-Host "Desktop customization completed."
+
+      - name: Create RDP User
         shell: pwsh
         env:
           RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
-            throw "Set the RDP_PASSWORD repository secret first."
+            throw "RDP_PASSWORD secret is missing."
           }
 
-          $secure = ConvertTo-SecureString `
+          $securePassword = ConvertTo-SecureString `
             $env:RDP_PASSWORD -AsPlainText -Force
 
-          if (Get-LocalUser -Name "RDPUSER" -ErrorAction SilentlyContinue) {
-            Set-LocalUser -Name "RDPUSER" -Password $secure
+          if (Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue) {
+            Set-LocalUser -Name "RDP" -Password $securePassword
           } else {
-            New-LocalUser -Name "RDPUSER" `
-              -Password $secure `
-              -PasswordNeverExpires
+            New-LocalUser `
+              -Name "RDP" `
+              -Password $securePassword `
+              -AccountNeverExpires
           }
 
-          Add-LocalGroupMember -Group "Administrators" `
-            -Member "RDPUSER" -ErrorAction SilentlyContinue
+          Add-LocalGroupMember `
+            -Group "Administrators" `
+            -Member "RDP" `
+            -ErrorAction SilentlyContinue
 
-          Add-LocalGroupMember -Group "Remote Desktop Users" `
-            -Member "RDPUSER" -ErrorAction SilentlyContinue
+          Add-LocalGroupMember `
+            -Group "Remote Desktop Users" `
+            -Member "RDP" `
+            -ErrorAction SilentlyContinue
 
-          Set-ItemProperty `
-            "HKLM:\System\CurrentControlSet\Control\Terminal Server" `
-            -Name fDenyTSConnections -Value 0
+          Write-Host "RDP account configured."
 
-          Set-ItemProperty `
-            "HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" `
-            -Name UserAuthentication -Value 1
+      - name: Enable Remote Desktop
+        shell: pwsh
+        run: |
+          $rdp = "HKLM:\System\CurrentControlSet\Control\Terminal Server"
+
+          Set-ItemProperty $rdp `
+            -Name fDenyTSConnections `
+            -Value 0
+
+          $tcp = "$rdp\WinStations\RDP-Tcp"
+
+          Set-ItemProperty $tcp `
+            -Name UserAuthentication `
+            -Value 1
+
+          Set-ItemProperty $tcp `
+            -Name SecurityLayer `
+            -Value 1
 
           Set-Service TermService -StartupType Automatic
           Start-Service TermService
 
-          Disable-NetFirewallRule -DisplayGroup "Remote Desktop" `
+          # Remove existing custom rule
+          Remove-NetFirewallRule `
+            -DisplayName "RDP-Tailscale" `
             -ErrorAction SilentlyContinue
 
+          # Allow RDP only from Tailscale IP range
           New-NetFirewallRule `
-            -DisplayName "RDP over Tailscale" `
+            -DisplayName "RDP-Tailscale" `
             -Direction Inbound `
             -Protocol TCP `
             -LocalPort 3389 `
             -RemoteAddress "100.64.0.0/10" `
+            -Profile Any `
             -Action Allow
 
-      - name: Connect Tailscale
-        uses: tailscale/github-action@v4
-        with:
-          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
-          audience: ${{ secrets.TS_AUDIENCE }}
-          tags: tag:ci
+          # Disable broad built-in RDP rules
+          Disable-NetFirewallRule `
+            -DisplayGroup "Remote Desktop" `
+            -ErrorAction SilentlyContinue
 
-      - name: Get RDP Address
+          Write-Host "RDP configured."
+
+      - name: Install Tailscale
         shell: pwsh
         run: |
-          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
-          $ip = & $ts ip -4
+          $url = "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi"
 
-          if (-not $ip) {
-            throw "Tailscale IP unavailable"
+          $installer = "$env:TEMP\tailscale.msi"
+
+          Invoke-WebRequest -Uri $url -OutFile $installer
+
+          $process = Start-Process msiexec.exe `
+            -ArgumentList "/i `"$installer`" /quiet /norestart" `
+            -Wait -PassThru
+
+          Remove-Item $installer -Force
+
+          if ($process.ExitCode -notin @(0, 3010)) {
+            throw "Tailscale installation failed."
           }
 
-          "RDP_ADDRESS=$ip" >> $env:GITHUB_ENV
+          Start-Service Tailscale -ErrorAction SilentlyContinue
 
-          Write-Host "RDP address: $ip"
-          Write-Host "Username: RDPUSER"
-          Write-Host "Port: 3389"
-          Write-Host "Password: use your RDP_PASSWORD secret"
+          Write-Host "Tailscale installed."
 
-      - name: Keep Desktop Running
+      - name: Connect Tailscale
+        shell: pwsh
+        env:
+          TS_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:TS_AUTH_KEY)) {
+            throw "TAILSCALE_AUTH_KEY secret is missing."
+          }
+
+          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          $hostname = "github-rdp-$env:RUN_ID"
+
+          & $ts up `
+            --authkey="$env:TS_AUTH_KEY" `
+            --hostname="$hostname"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Tailscale connection failed."
+          }
+
+          $ip = $null
+
+          for ($i = 0; $i -lt 30; $i++) {
+            $ip = (& $ts ip -4 | Select-Object -First 1).Trim()
+
+            if ($ip -match '^100\.') {
+              break
+            }
+
+            Start-Sleep -Seconds 5
+          }
+
+          if ($ip -notmatch '^100\.') {
+            throw "Could not obtain Tailscale IPv4 address."
+          }
+
+          "TAILSCALE_IP=$ip" >> $env:GITHUB_ENV
+
+          Write-Host "Tailscale connected."
+
+      - name: Verify RDP Service
         shell: pwsh
         run: |
-          Write-Host "Temporary RDP desktop is running."
+          $service = Get-Service TermService
+
+          Write-Host "RDP service: $($service.Status)"
+
+          if ($service.Status -ne "Running") {
+            throw "Remote Desktop service is not running."
+          }
+
+          $listener = Get-NetTCPConnection `
+            -LocalPort 3389 `
+            -State Listen `
+            -ErrorAction SilentlyContinue
+
+          if (-not $listener) {
+            throw "RDP port 3389 is not listening."
+          }
+
+          Write-Host "RDP listener is active."
+          Write-Host "Tailscale address: $env:TAILSCALE_IP"
+
+      - name: Maintain Connection
+        shell: pwsh
+        run: |
+          Write-Host ""
+          Write-Host "======= RDP ACCESS ======="
+          Write-Host "Address: $env:TAILSCALE_IP"
+          Write-Host "Port: 3389"
+          Write-Host "Username: RDP"
+          Write-Host "Password: Your RDP_PASSWORD secret"
+          Write-Host "=========================="
 
           while ($true) {
-            Write-Host "RDP active: $(Get-Date)"
+            Write-Host "[$(Get-Date)] RDP Active"
             Start-Sleep -Seconds 300
           }
+          
