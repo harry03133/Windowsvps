@@ -1,4 +1,3 @@
-
 name: Temporary Windows RDP
 
 on:
@@ -10,15 +9,7 @@ jobs:
     timeout-minutes: 360
 
     steps:
-      - name: Windows Environment Diagnostics
-        shell: pwsh
-        run: |
-          Write-Host "======= WINDOWS DIAGNOSTICS ======="
-          Get-ComputerInfo | Select-Object WindowsProductName, WindowsVersion, OsBuildNumber
-          Write-Host "Architecture: $env:PROCESSOR_ARCHITECTURE"
-          Write-Host "==================================="
-
-      - name: Configure Desktop
+      - name: Configure Windows Desktop
         shell: pwsh
         run: |
           $theme = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
@@ -31,6 +22,7 @@ jobs:
           $explorer = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
           New-Item -Path $explorer -Force | Out-Null
 
+          Set-ItemProperty $explorer TaskbarAl 0
           Set-ItemProperty $explorer HideFileExt 0
           Set-ItemProperty $explorer Hidden 1
 
@@ -42,15 +34,15 @@ jobs:
           RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
-            throw "RDP_PASSWORD secret missing."
+            throw "RDP_PASSWORD secret is missing."
           }
 
-          $password = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
+          $securePassword = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
 
           if (Get-LocalUser -Name RDP -ErrorAction SilentlyContinue) {
-            Set-LocalUser -Name RDP -Password $password
+            Set-LocalUser -Name RDP -Password $securePassword
           } else {
-            New-LocalUser -Name RDP -Password $password -AccountNeverExpires
+            New-LocalUser -Name RDP -Password $securePassword -AccountNeverExpires
           }
 
           Add-LocalGroupMember -Group Administrators -Member RDP -ErrorAction SilentlyContinue
@@ -58,7 +50,7 @@ jobs:
 
           Write-Host "RDP user configured."
 
-      - name: Enable RDP
+      - name: Enable Remote Desktop
         shell: pwsh
         run: |
           $rdp = "HKLM:\System\CurrentControlSet\Control\Terminal Server"
@@ -85,27 +77,29 @@ jobs:
 
           Disable-NetFirewallRule -DisplayGroup "Remote Desktop" -ErrorAction SilentlyContinue
 
-          Write-Host "RDP enabled."
+          Write-Host "RDP configured."
 
-      - name: Install Tailscale
+      - name: Install Tailscale 1.82.0
         shell: pwsh
         run: |
-          $url = "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi"
-          $file = "$env:TEMP\tailscale.msi"
+          $url = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $installer = "$env:TEMP\tailscale.msi"
 
-          Invoke-WebRequest $url -OutFile $file
+          Invoke-WebRequest -Uri $url -OutFile $installer
 
-          $p = Start-Process msiexec.exe `
-            -ArgumentList "/i `"$file`" /quiet /norestart" `
+          $process = Start-Process msiexec.exe `
+            -ArgumentList "/i `"$installer`" /quiet /norestart" `
             -Wait -PassThru
 
-          Remove-Item $file -Force
+          Remove-Item $installer -Force
 
-          if ($p.ExitCode -notin @(0,3010)) {
+          if ($process.ExitCode -notin @(0,3010)) {
             throw "Tailscale installation failed."
           }
 
           Start-Service Tailscale -ErrorAction SilentlyContinue
+
+          Write-Host "Tailscale installed."
 
       - name: Connect Tailscale
         shell: pwsh
@@ -114,12 +108,14 @@ jobs:
           RUN_ID: ${{ github.run_id }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:TS_AUTH_KEY)) {
-            throw "TAILSCALE_AUTH_KEY missing."
+            throw "TAILSCALE_AUTH_KEY is missing."
           }
 
           $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
 
-          & $ts up --authkey="$env:TS_AUTH_KEY" --hostname="github-rdp-$env:RUN_ID"
+          & $ts up `
+            --authkey="$env:TS_AUTH_KEY" `
+            --hostname="github-rdp-$env:RUN_ID"
 
           if ($LASTEXITCODE -ne 0) {
             throw "Tailscale connection failed."
@@ -127,10 +123,14 @@ jobs:
 
           $ip = $null
 
-          for ($i=0; $i -lt 30; $i++) {
+          for ($i = 0; $i -lt 30; $i++) {
             $ip = (& $ts ip -4 | Select-Object -First 1).Trim()
-            if ($ip -match '^100\.') { break }
-            Start-Sleep 5
+
+            if ($ip -match '^100\.') {
+              break
+            }
+
+            Start-Sleep -Seconds 5
           }
 
           if ($ip -notmatch '^100\.') {
@@ -138,37 +138,47 @@ jobs:
           }
 
           "TAILSCALE_IP=$ip" >> $env:GITHUB_ENV
+
           Write-Host "Tailscale connected."
 
-      - name: Verify RDP
+      - name: Verify RDP and Network
         shell: pwsh
         run: |
-          $service = Get-Service TermService
+          Write-Host "======= WINDOWS DIAGNOSTICS ======="
 
-          Write-Host "RDP service: $($service.Status)"
+          Get-ComputerInfo |
+            Select-Object WindowsProductName, WindowsVersion, OsBuildNumber
 
-          if ($service.Status -ne "Running") {
-            throw "RDP service failed."
+          Write-Host "RDP service:"
+          Get-Service TermService
+
+          if ((Get-Service TermService).Status -ne "Running") {
+            throw "RDP service is not running."
           }
 
-          $listener = Get-NetTCPConnection -LocalPort 3389 -State Listen -ErrorAction SilentlyContinue
+          $listener = Get-NetTCPConnection `
+            -LocalPort 3389 `
+            -State Listen `
+            -ErrorAction SilentlyContinue
 
           if (-not $listener) {
-            throw "Port 3389 is not listening."
+            throw "RDP port 3389 is not listening."
           }
 
-          Test-NetConnection -ComputerName localhost -Port 3389
-
+          Write-Host "RDP listener active."
           Write-Host "Tailscale IP: $env:TAILSCALE_IP"
+
+          Write-Host "======= DIAGNOSTICS COMPLETE ======="
 
       - name: Maintain Connection
         shell: pwsh
         run: |
+          Write-Host ""
           Write-Host "======= RDP ACCESS ======="
           Write-Host "Address: $env:TAILSCALE_IP"
           Write-Host "Port: 3389"
           Write-Host "Username: RDP"
-          Write-Host "Password: GitHub RDP_PASSWORD secret"
+          Write-Host "Password: Your RDP_PASSWORD secret"
           Write-Host "=========================="
 
           while ($true) {
