@@ -48,32 +48,59 @@ jobs:
             dir=in action=allow protocol=TCP localport=3389 `
             remoteip=100.64.0.0/10
 
-      - name: Create RDP User
+      - name: Create RDP Administrator User
         shell: powershell
         env:
           RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
         run: |
+          $ErrorActionPreference = "Stop"
+
           if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
             throw "Add RDP_PASSWORD to GitHub Secrets."
           }
 
+          $user = "RDP"
+
           $securePass = ConvertTo-SecureString `
             $env:RDP_PASSWORD -AsPlainText -Force
 
-          if (-not (Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue)) {
-            New-LocalUser -Name "RDP" `
+          if (-not (Get-LocalUser -Name $user -ErrorAction SilentlyContinue)) {
+            New-LocalUser -Name $user `
               -Password $securePass `
+              -FullName "RDP Administrator" `
+              -Description "RDP Administrator Account" `
               -AccountNeverExpires
-          } else {
-            Set-LocalUser -Name "RDP" -Password $securePass
+          }
+          else {
+            Set-LocalUser -Name $user -Password $securePass
+            Enable-LocalUser -Name $user
           }
 
+          # Add RDP to Administrators group
+          $adminGroup = Get-LocalGroup -SID "S-1-5-32-544"
+
           Add-LocalGroupMember `
-            -Group "Remote Desktop Users" `
-            -Member "RDP" `
+            -Group $adminGroup `
+            -Member $user `
             -ErrorAction SilentlyContinue
 
-          Write-Host "RDP account configured."
+          # Add RDP to Remote Desktop Users
+          $rdpGroup = Get-LocalGroup -SID "S-1-5-32-555"
+
+          Add-LocalGroupMember `
+            -Group $rdpGroup `
+            -Member $user `
+            -ErrorAction SilentlyContinue
+
+          # Verify administrator membership
+          $members = Get-LocalGroupMember -Group $adminGroup
+
+          if (-not ($members | Where-Object { $_.Name -match '\\RDP$' })) {
+            throw "RDP administrator membership verification failed."
+          }
+
+          Write-Host "RDP account created successfully."
+          Write-Host "Administrator privileges verified."
 
       - name: Install Tailscale 1.82.0
         shell: powershell
@@ -140,16 +167,22 @@ jobs:
 
           Write-Host "RDP service is responding."
 
+          Write-Host "Checking administrator privileges..."
+
+          Get-LocalGroupMember -SID "S-1-5-32-544"
+
       - name: Maintain Connection
         shell: powershell
         run: |
           Write-Host "========== RDP ACCESS =========="
           Write-Host "Address: $env:TAILSCALE_IP"
-          Write-Host "Username: RDP"
+          Write-Host "Username: .\RDP"
           Write-Host "Password: Stored in GitHub Secrets"
+          Write-Host "Account: Local Administrator"
           Write-Host "================================"
 
           while ($true) {
             Write-Host "[$(Get-Date)] RDP Active"
             Start-Sleep -Seconds 300
           }
+          
