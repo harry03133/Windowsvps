@@ -1,3 +1,4 @@
+
 name: RDP
 
 on:
@@ -6,160 +7,172 @@ on:
 jobs:
   secure-rdp:
     runs-on: windows-latest
-    timeout-minutes: 3600
+    timeout-minutes: 360
 
     steps:
       - name: Configure Windows Desktop
+        shell: powershell
         run: |
-          New-Item -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize" -Force
-          Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize" -Name "AppsUseLightTheme" -Value 0
-          Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize" -Name "SystemUsesLightTheme" -Value 0
-          Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize" -Name "EnableTransparency" -Value 1
+          # Dark Windows theme
+          $theme = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+          New-Item -Path $theme -Force | Out-Null
+          Set-ItemProperty $theme AppsUseLightTheme 0
+          Set-ItemProperty $theme SystemUsesLightTheme 0
+          Set-ItemProperty $theme EnableTransparency 1
 
-          New-Item -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Force
-          Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Name "TaskbarAl" -Value 0
-          Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Name "HideFileExt" -Value 0
-          Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Name "Hidden" -Value 1
+          # Explorer settings
+          $explorer = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+          New-Item -Path $explorer -Force | Out-Null
+          Set-ItemProperty $explorer HideFileExt 0
+          Set-ItemProperty $explorer Hidden 1
+          Set-ItemProperty $explorer TaskbarAl 0
 
-          # Enable secure Remote Desktop
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 1 -Force
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "SecurityLayer" -Value 1 -Force
+          # Time configuration
+          Set-TimeZone -Id "Pakistan Standard Time"
+          w32tm /resync /force
 
-          # Allow RDP through Tailscale only
-          netsh advfirewall firewall delete rule name="RDP-Tailscale"
-          netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389 remoteip=100.64.0.0/10
+          # DNS diagnostics
+          Clear-DnsClientCache
+
+          Write-Host "Windows configuration completed."
 
       - name: Create RDP User
+        shell: powershell
         run: |
-          Add-Type -AssemblyName System.Security
+          $password = ([guid]::NewGuid().ToString("N")) +
+                      "Aa1!"
 
-          $charSet = @{
-              Upper   = [char[]](65..90)
-              Lower   = [char[]](97..122)
-              Number  = [char[]](48..57)
-              Special = ([char[]](33..47) + [char[]](58..64) + [char[]](91..96) + [char[]](123..126))
-          }
-
-          $rawPassword = @()
-          $rawPassword += $charSet.Upper | Get-Random -Count 4
-          $rawPassword += $charSet.Lower | Get-Random -Count 4
-          $rawPassword += $charSet.Number | Get-Random -Count 4
-          $rawPassword += $charSet.Special | Get-Random -Count 4
-
-          $password = -join ($rawPassword | Sort-Object { Get-Random })
           $securePass = ConvertTo-SecureString $password -AsPlainText -Force
 
-          New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires
-          Add-LocalGroupMember -Group "Administrators" -Member "RDP"
-          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP"
+          if (-not (Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue)) {
+              New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires
+          } else {
+              Set-LocalUser -Name "RDP" -Password $securePass
+          }
+
+          Add-LocalGroupMember -Group "Administrators" -Member "RDP" -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP" -ErrorAction SilentlyContinue
 
           "RDP_CREDS=User: RDP | Password: $password" >> $env:GITHUB_ENV
 
-          if (-not (Get-LocalUser -Name "RDP")) {
-              Write-Error "User creation failed"
-              exit 1
-          }
-
-      - name: Install RDP Login Popup
+      - name: Configure Remote Desktop
+        shell: powershell
         run: |
-          # Create a real Windows dialog using VBScript
-          $popupPath = "C:\ProgramData\RdpPopup.vbs"
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+            -Name fDenyTSConnections -Value 0
 
-          $popupScript = @'
-          Set WshShell = CreateObject("WScript.Shell")
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name UserAuthentication -Value 1
 
-          message = "Windows created a temporary paging file on your computer " & _
-          "because of a problem that occurred with your paging file " & _
-          "configuration when you started your computer. The total " & _
-          "paging file size for all disk drives may be somewhat larger " & _
-          "than the size you specified."
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop" -ErrorAction SilentlyContinue
 
-          WshShell.Popup message, 0, "System Properties", 64
-          '@
+          New-NetFirewallRule `
+            -DisplayName "RDP-Tailscale" `
+            -Direction Inbound `
+            -Protocol TCP `
+            -LocalPort 3389 `
+            -RemoteAddress 100.64.0.0/10 `
+            -Action Allow `
+            -ErrorAction SilentlyContinue
 
-          Set-Content -Path $popupPath -Value $popupScript -Encoding ASCII
-
-          # Schedule popup for every RDP login
-          $account = "$env:COMPUTERNAME\RDP"
-
-          $action = New-ScheduledTaskAction `
-              -Execute "$env:SystemRoot\System32\wscript.exe" `
-              -Argument "`"$popupPath`""
-
-          $trigger = New-ScheduledTaskTrigger -AtLogOn -User $account
-          $trigger.Delay = "PT5S"
-
-          $principal = New-ScheduledTaskPrincipal `
-              -UserId $account `
-              -LogonType Interactive `
-              -RunLevel Limited
-
-          $settings = New-ScheduledTaskSettingsSet `
-              -AllowStartIfOnBatteries `
-              -DontStopIfGoingOnBatteries
-
-          Register-ScheduledTask `
-              -TaskName "RDP System Properties Popup" `
-              -Action $action `
-              -Trigger $trigger `
-              -Principal $principal `
-              -Settings $settings `
-              -Force
-
-          Write-Host "RDP login popup configured successfully."
+          Restart-Service TermService -Force
 
       - name: Install Tailscale
+        shell: powershell
         run: |
-          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
-          $installerPath = "$env:TEMP\tailscale.msi"
+          $url = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $installer = "$env:TEMP\tailscale.msi"
 
-          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
-          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
-          Remove-Item $installerPath -Force
+          Invoke-WebRequest $url -OutFile $installer
+
+          Start-Process msiexec.exe `
+            -ArgumentList "/i `"$installer`" /quiet /norestart" `
+            -Wait
+
+          Remove-Item $installer -Force
 
       - name: Establish Tailscale Connection
+        shell: powershell
+        env:
+          TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
         run: |
-          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-$env:GITHUB_RUN_ID
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up `
+            --authkey="$env:TS_AUTHKEY" `
+            --hostname="gh-runner-$env:GITHUB_RUN_ID"
 
           $tsIP = $null
-          $retries = 0
 
-          while (-not $tsIP -and $retries -lt 10) {
+          for ($i = 0; $i -lt 20; $i++) {
               $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
+
+              if ($tsIP) { break }
+
               Start-Sleep -Seconds 5
-              $retries++
           }
 
           if (-not $tsIP) {
-              Write-Error "Tailscale IP not assigned. Exiting."
-              exit 1
+              throw "Tailscale IP unavailable"
           }
 
-          echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+          "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+
+      - name: System and Network Diagnostics
+        shell: powershell
+        run: |
+          Write-Host "=== WINDOWS ==="
+          Get-ComputerInfo |
+            Select-Object WindowsProductName, WindowsVersion, OsArchitecture
+
+          Write-Host "=== DISK INFORMATION ==="
+          Get-Disk |
+            Select-Object Number, FriendlyName, BusType, PartitionStyle
+
+          Write-Host "=== NETWORK ADAPTERS ==="
+          Get-NetAdapter |
+            Select-Object Name, InterfaceDescription, Status
+
+          Write-Host "=== DNS ==="
+          Get-DnsClientServerAddress
+
+          Write-Host "=== TIME ZONE ==="
+          Get-TimeZone
+
+          Write-Host "=== NETWORK TEST ==="
+          Test-NetConnection github.com -Port 443
+
+          Write-Host "=== TAILSCALE STATUS ==="
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" status
+
+          Write-Host "=== RDP LISTENER ==="
+          Get-NetTCPConnection -State Listen -LocalPort 3389
 
       - name: Verify RDP Accessibility
+        shell: powershell
         run: |
           Write-Host "Tailscale IP: $env:TAILSCALE_IP"
 
-          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
+          $result = Test-NetConnection `
+            -ComputerName 127.0.0.1 `
+            -Port 3389
 
-          if (-not $testResult.TcpTestSucceeded) {
-              Write-Error "TCP connection to RDP port 3389 failed"
-              exit 1
+          if (-not $result.TcpTestSucceeded) {
+              throw "RDP listener unavailable"
           }
 
-          Write-Host "TCP connectivity successful!"
+          Write-Host "RDP listener verified."
 
       - name: Maintain Connection
+        shell: powershell
         run: |
-          Write-Host "`n=== RDP ACCESS ==="
+          Write-Host "=== RDP ACCESS ==="
           Write-Host "Address: $env:TAILSCALE_IP"
           Write-Host "Username: RDP"
           Write-Host "Credentials: $env:RDP_CREDS"
-          Write-Host "==================`n"
 
           while ($true) {
               Write-Host "[$(Get-Date)] RDP Active"
               Start-Sleep -Seconds 300
           }
+          
